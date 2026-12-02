@@ -218,17 +218,41 @@ module.exports = function LaurelChanger(mod) {
         saveCache();
     }
 
-    mod.hook('S_LOAD_ACHIEVEMENT_LIST', 2, HOOK_OPTS, (event, fake) => {
-        patchEventV2(event);
-        if (!fake) storeAchievementSnapshot(event, 2);
-        return true;
-    });
+    function onAchievementList(version) {
+        return (event, fake) => {
+            if (version === 2) patchEventV2(event);
+            else patchEventV1(event);
+            if (!fake) storeAchievementSnapshot(event, version);
+            return true;
+        };
+    }
 
-    mod.tryHook('S_LOAD_ACHIEVEMENT_LIST', 1, HOOK_OPTS, (event, fake) => {
-        patchEventV1(event);
-        if (!fake) storeAchievementSnapshot(event, 1);
-        return true;
-    });
+    // Read the list with one definition only. v1 names the accomplished count and the
+    // achievement array the same ("achievements"), so writing the packet back with v1
+    // sends the count as 0. v1 is only a fallback for data that has no v2.
+    const listVersion = mod.tryHook('S_LOAD_ACHIEVEMENT_LIST', 2, HOOK_OPTS, onAchievementList(2)) ? 2 : 1;
+    if (listVersion === 1) mod.hook('S_LOAD_ACHIEVEMENT_LIST', 1, HOOK_OPTS, onAchievementList(1));
+
+    // Old caches were saved from the v1 hook. Rename the fields to v2 and rebuild the count.
+    function v1ToV2(data) {
+        const achievements = (data.achievements || []).map(a => ({
+            id: a.id,
+            completionTime: a.completionTime !== undefined ? a.completionTime : a.completed,
+        }));
+        return {
+            gameId: data.gameId !== undefined ? data.gameId : data.cid,
+            possible: data.possible !== undefined ? data.possible : (data.unk1 || 0),
+            accomplished: achievements.length,
+            laurelPoints: data.laurelPoints !== undefined ? data.laurelPoints : (data.unk3 || 0),
+            title: data.title !== undefined ? data.title : (data.unk4 || 0),
+            achievements,
+            history: (data.history || []).map(h => ({
+                season: h.season,
+                laurel: h.laurel,
+                seasonStartTime: h.seasonStartTime !== undefined ? h.seasonStartTime : h.startDate,
+            })),
+        };
+    }
 
     mod.hook('S_GET_USER_LIST', '*', HOOK_OPTS, (event) => {
         if (!event.characters) return;
@@ -252,12 +276,15 @@ module.exports = function LaurelChanger(mod) {
 
     // ---------- Resend orchestration ----------
 
+    let resendTimers = [];
+
+    // Login, loading screen, spawn and zone change arrive close together.
+    // Restart one burst instead of stacking a burst for each of them.
     function scheduleResendBurst() {
         if (!lastAchievementEvent || !achievementListVersion) return;
         achievementSeeded = true;
-        for (const delay of RESEND_DELAYS) {
-            mod.setTimeout(() => resendAchievement(), delay);
-        }
+        for (const timer of resendTimers) mod.clearTimeout(timer);
+        resendTimers = RESEND_DELAYS.map(delay => mod.setTimeout(() => resendAchievement(), delay));
     }
 
     function resendAchievement() {
@@ -275,6 +302,9 @@ module.exports = function LaurelChanger(mod) {
             }
             if (achievementListVersion === 2) {
                 pkt.laurelPoints = target;
+                if (pkt.accomplished === undefined && Array.isArray(pkt.achievements)) {
+                    pkt.accomplished = pkt.achievements.length;
+                }
                 mod.trySend('S_LOAD_ACHIEVEMENT_LIST', 2, pkt);
             } else {
                 pkt.unk3 = target;
@@ -332,6 +362,10 @@ module.exports = function LaurelChanger(mod) {
     // ---------- Boot ----------
 
     loadCache();
+    if (lastAchievementEvent && achievementListVersion === 1 && listVersion === 2) {
+        lastAchievementEvent = v1ToV2(lastAchievementEvent);
+        achievementListVersion = 2;
+    }
     if (lastAchievementEvent) {
         if (achievementListVersion === 2) patchEventV2(lastAchievementEvent);
         else patchEventV1(lastAchievementEvent);
