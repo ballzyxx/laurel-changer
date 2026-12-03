@@ -45,6 +45,16 @@ module.exports = function LaurelChanger(mod) {
     const cachePath = path.join(__dirname, 'achievement_cache.json');
 
     // ---------- Disk-backed cache so reloads don't lose the baseline ----------
+    // One list per character ("serverId:playerId"). A character's list is never sent to another one.
+
+    const savedLists = new Map();
+    let currentCharacter = null;
+
+    function characterKey(playerId) {
+        if (playerId === undefined || playerId === null || playerId === '') return null;
+        const serverId = mod.serverId !== undefined && mod.serverId !== null ? mod.serverId : 0;
+        return `${serverId}:${playerId}`;
+    }
 
     function loadCache() {
         try {
@@ -52,33 +62,49 @@ module.exports = function LaurelChanger(mod) {
             const raw = fs.readFileSync(cachePath, 'utf8');
             const parsed = JSON.parse(raw, (_, v) =>
                 (typeof v === 'string' && /^bigint:/.test(v)) ? BigInt(v.slice(7)) : v);
-            if (!parsed || typeof parsed !== 'object') return;
+            // Files from 2.13 and older hold one list without saying whose it is. They are dropped.
+            if (!parsed || typeof parsed !== 'object' || !parsed.characters) return;
 
-            if (parsed.version && parsed.data) {
-                achievementListVersion = parsed.version;
-                lastAchievementEvent = parsed.data;
-            } else if (parsed.gameId !== undefined) {
-                achievementListVersion = 2;
-                lastAchievementEvent = parsed;
-            } else if (parsed.cid !== undefined) {
-                achievementListVersion = 1;
-                lastAchievementEvent = parsed;
+            for (const key of Object.keys(parsed.characters)) {
+                const entry = parsed.characters[key];
+                if (!entry || !entry.data || !entry.version) continue;
+                let version = Number(entry.version);
+                let data = entry.data;
+                if (version === 1 && listVersion === 2) {
+                    data = v1ToV2(data);
+                    version = 2;
+                }
+                if (version === 2) patchEventV2(data);
+                else patchEventV1(data);
+                savedLists.set(key, { version, data });
             }
-            if (lastAchievementEvent && achievementListVersion) achievementSeeded = true;
         } catch (_) { /* ignore — first run or corrupt file */ }
     }
 
     function saveCache() {
         try {
-            if (!lastAchievementEvent || !achievementListVersion) return;
-            const payload = {
-                version: achievementListVersion,
-                data: lastAchievementEvent
-            };
-            const json = JSON.stringify(payload, (_, v) =>
+            const characters = {};
+            for (const [key, entry] of savedLists) characters[key] = entry;
+            const json = JSON.stringify({ format: 3, characters }, (_, v) =>
                 typeof v === 'bigint' ? `bigint:${v.toString()}` : v);
             fs.writeFileSync(cachePath, json);
         } catch (_) { /* non-fatal */ }
+    }
+
+    // Use this character's own saved list, or none until the server sends one.
+    function selectCharacter(playerId) {
+        currentCharacter = characterKey(playerId);
+        const entry = currentCharacter ? savedLists.get(currentCharacter) : null;
+        lastAchievementEvent = entry ? cloneAchievementEvent(entry.data) : null;
+        achievementListVersion = entry ? entry.version : null;
+        achievementSeeded = !!entry;
+    }
+
+    function isMyList(event) {
+        const gid = event.gameId !== undefined ? event.gameId : event.cid;
+        const me = mod.game && mod.game.me;
+        if (gid === undefined || !me || me.gameId === undefined || me.gameId === null) return true;
+        try { return BigInt(gid) === BigInt(me.gameId); } catch (_) { return true; }
     }
 
     function saveSettings() {
@@ -215,11 +241,15 @@ module.exports = function LaurelChanger(mod) {
         lastAchievementEvent = cloneAchievementEvent(event);
         achievementListVersion = version;
         achievementSeeded = true;
+        if (!currentCharacter) return;
+        savedLists.set(currentCharacter, { version, data: cloneAchievementEvent(event) });
         saveCache();
     }
 
     function onAchievementList(version) {
         return (event, fake) => {
+            // Another player's list is left as the server sent it, and never saved as yours.
+            if (!isMyList(event)) return;
             if (version === 2) patchEventV2(event);
             else patchEventV1(event);
             if (!fake) storeAchievementSnapshot(event, version);
@@ -313,9 +343,15 @@ module.exports = function LaurelChanger(mod) {
         } catch (_) { /* silently fail individual resend */ }
     }
 
+    function stopResendBurst() {
+        for (const timer of resendTimers) mod.clearTimeout(timer);
+        resendTimers = [];
+    }
+
     mod.tryHook('S_LOGIN', '*', (event) => {
+        const me = mod.game && mod.game.me;
+        selectCharacter(event.playerId !== undefined ? event.playerId : (me ? me.playerId : null));
         bindCacheToMe(event);
-        if (lastAchievementEvent && achievementListVersion) achievementSeeded = true;
         const changed = patchAppearance(event);
         scheduleResendBurst();
         if (changed) return true;
@@ -334,6 +370,16 @@ module.exports = function LaurelChanger(mod) {
     if (mod.game && mod.game.me) {
         onChangeZone = () => scheduleResendBurst();
         mod.game.me.on('change_zone', onChangeZone);
+    }
+
+    // mod.game is shared by all mods and is not cleaned up on unload, so the destructor removes this.
+    let onLeaveGame = null;
+    if (mod.game && typeof mod.game.on === 'function') {
+        onLeaveGame = () => {
+            stopResendBurst();
+            selectCharacter(null);
+        };
+        mod.game.on('leave_game', onLeaveGame);
     }
 
     // ---------- Command ----------
@@ -355,21 +401,17 @@ module.exports = function LaurelChanger(mod) {
 
         scheduleResendBurst();
         if (!achievementSeeded) {
-            mod.command.message('Open your profile once or relog to seed the cache, then it will persist across channels and reloads.');
+            mod.command.message('This character\'s achievement list isn\'t saved yet. Open your profile once (or relog), then it stays across channels, reloads and restarts.');
         }
     });
 
     // ---------- Boot ----------
 
     loadCache();
-    if (lastAchievementEvent && achievementListVersion === 1 && listVersion === 2) {
-        lastAchievementEvent = v1ToV2(lastAchievementEvent);
-        achievementListVersion = 2;
-    }
-    if (lastAchievementEvent) {
-        if (achievementListVersion === 2) patchEventV2(lastAchievementEvent);
-        else patchEventV1(lastAchievementEvent);
-        saveCache();
+    // Reloaded while in game: use the list of the character that is logged in.
+    if (mod.game && mod.game.isIngame && mod.game.me && mod.game.me.playerId !== undefined && mod.game.me.playerId !== null) {
+        selectCharacter(mod.game.me.playerId);
+        bindCacheToMe({ gameId: mod.game.me.gameId });
     }
 
     const log = (msg) => {
@@ -382,6 +424,7 @@ module.exports = function LaurelChanger(mod) {
         if (onChangeZone && mod.game && mod.game.me) {
             mod.game.me.removeListener('change_zone', onChangeZone);
         }
+        if (onLeaveGame && mod.game) mod.game.removeListener('leave_game', onLeaveGame);
         mod.command.remove('laurel');
     };
 };
